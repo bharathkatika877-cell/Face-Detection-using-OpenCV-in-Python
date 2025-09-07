@@ -1,0 +1,127 @@
+import argparse
+import time
+import cv2
+import os
+
+def load_net(prototxt, weights, prefer_gpu=False):
+    if not os.path.exists(prototxt) or not os.path.exists(weights):
+        raise FileNotFoundError("Model files not found. Check --prototxt and --weights paths.")
+    net = cv2.dnn.readNetFromCaffe(prototxt, weights)
+
+    # Try to use CUDA if requested and available
+    if prefer_gpu:
+        try:
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_CUDA)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CUDA)
+        except Exception:
+            # Fallback to CPU if CUDA not built in
+            net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+            net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+    else:
+        net.setPreferableBackend(cv2.dnn.DNN_BACKEND_OPENCV)
+        net.setPreferableTarget(cv2.dnn.DNN_TARGET_CPU)
+
+    return net
+
+def detect_faces(net, frame, conf_threshold=0.5):
+    (h, w) = frame.shape[:2]
+    blob = cv2.dnn.blobFromImage(frame, 1.0, (300, 300),
+                                 (104.0, 177.0, 123.0), swapRB=False, crop=False)
+    net.setInput(blob)
+    detections = net.forward()
+
+    boxes = []
+    for i in range(0, detections.shape[2]):
+        confidence = float(detections[0, 0, i, 2])
+        if confidence >= conf_threshold:
+            box = detections[0, 0, i, 3:7] * [w, h, w, h]
+            (x1, y1, x2, y2) = box.astype("int")
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(w - 1, x2), min(h - 1, y2)
+            boxes.append((x1, y1, x2, y2, confidence))
+    return boxes
+
+def draw_boxes(frame, boxes):
+    for (x1, y1, x2, y2, conf) in boxes:
+        cv2.rectangle(frame, (x1, y1), (x2, y2), (0, 255, 0), 2)
+        label = f"{conf*100:.1f}%"
+        y = y1 - 10 if y1 - 10 > 10 else y1 + 20
+        cv2.putText(frame, label, (x1, y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+    return frame
+
+def process_image(args, net):
+    img = cv2.imread(args.image)
+    if img is None:
+        raise FileNotFoundError(f"Could not read image: {args.image}")
+    start = time.time()
+    boxes = detect_faces(net, img, args.threshold)
+    elapsed = (time.time() - start) * 1000
+    out = draw_boxes(img, boxes)
+    print(f"Detected {len(boxes)} face(s) in {elapsed:.1f} ms at threshold={args.threshold}")
+
+    if args.output:
+        cv2.imwrite(args.output, out)
+        print(f"Saved: {args.output}")
+    if args.display:
+        cv2.imshow("Face Detection", out)
+        cv2.waitKey(0)
+        cv2.destroyAllWindows()
+
+def process_video(args, net):
+    cap = cv2.VideoCapture(0 if args.video in [None, "cam", "webcam"] else args.video)
+    if not cap.isOpened():
+        raise RuntimeError("Could not open video/camera.")
+
+    # Prepare writer if output path given
+    writer = None
+    if args.output:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        w  = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)  or 640)
+        h  = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 480)
+        writer = cv2.VideoWriter(args.output, fourcc, fps, (w, h))
+
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            boxes = detect_faces(net, frame, args.threshold)
+            out = draw_boxes(frame, boxes)
+
+            if writer:
+                writer.write(out)
+            if args.display:
+                cv2.imshow("Face Detection", out)
+                if cv2.waitKey(1) & 0xFF == 27:  # ESC to quit
+                    break
+    finally:
+        cap.release()
+        if writer:
+            writer.release()
+        cv2.destroyAllWindows()
+        if args.output:
+            print(f"Saved video: {args.output}")
+
+def main():
+    ap = argparse.ArgumentParser(description="Deep Learning Face Detection with OpenCV DNN (Caffe ResNet-SSD).")
+    ap.add_argument("--prototxt", default=r"C:\face_models\deploy.prototxt", help="Path to deploy.prototxt")
+    ap.add_argument("--weights", default=r"C:\face_models\res10_300x300_ssd_iter_140000_fp16.caffemodel", help="Path to .caffemodel")
+    ap.add_argument("--image", help="Path to image. If set, runs image mode.")
+    ap.add_argument("--video", nargs="?", const="cam", help='Path to video file, or omit path to use webcam. Example: --video or --video "C:\\path\\clip.mp4"')
+    ap.add_argument("--output", help="Output path to save annotated image/video (optional).")
+    ap.add_argument("--threshold", type=float, default=0.5, help="Confidence threshold (0..1). Default 0.5")
+    ap.add_argument("--display", action="store_true", help="Show a window with detections.")
+    ap.add_argument("--gpu", action="store_true", help="Try to use CUDA (if your OpenCV is built with it).")
+    args = ap.parse_args()
+
+    net = load_net(args.prototxt, args.weights, prefer_gpu=args.gpu)
+
+    if args.image:
+        process_image(args, net)
+    else:
+        # If --image not given, run video mode (webcam by default)
+        process_video(args, net)
+
+if _name_ == "_main_":
+    main()
